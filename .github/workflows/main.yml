@@ -131,7 +131,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and publish API image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./backend
           push: true
@@ -139,7 +139,7 @@ jobs:
             ghcr.io/${{ github.repository_owner }}/excellence-api:latest
             ghcr.io/${{ github.repository_owner }}/excellence-api:${{ github.sha }}
       - name: Build and publish worker image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./backend
           file: ./backend/Dockerfile.worker
@@ -148,7 +148,7 @@ jobs:
             ghcr.io/${{ github.repository_owner }}/excellence-worker:latest
             ghcr.io/${{ github.repository_owner }}/excellence-worker:${{ github.sha }}
       - name: Build and publish web image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./frontend
           push: true
