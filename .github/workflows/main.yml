@@ -1,11 +1,157 @@
-name: Main Pipeline
+name: CI and container delivery
 
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  quality:
-    uses: ./.github/workflows/python-ci-reusable.yml
-    with:
-      python-version: "3.12"
+  backend:
+    name: Backend quality and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements-dev.txt
+        working-directory: backend
+      - name: Lint
+        run: ruff check app tests migrations
+        working-directory: backend
+      - name: Verify database migrations
+        run: alembic upgrade head
+        working-directory: backend
+      - name: Test
+        run: pytest --junitxml=junit.xml
+        working-directory: backend
+
+  frontend:
+    name: Frontend quality and build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
+      - name: Lint
+        run: npm run lint
+      - name: Type check
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+
+  integration:
+    name: Full-stack integration
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Start all services
+        run: docker compose up --detach --build --wait --wait-timeout 300
+      - name: Verify API, cache, worker and persisted task flow
+        run: |
+          python - <<'PY'
+          import json
+          import time
+          from urllib.request import Request, urlopen
+
+          base_url = "http://localhost:3000"
+
+          def request(path, method="GET", payload=None):
+              body = json.dumps(payload).encode() if payload is not None else None
+              headers = {"Content-Type": "application/json"} if body else {}
+              req = Request(f"{base_url}{path}", data=body, headers=headers, method=method)
+              with urlopen(req, timeout=10) as response:
+                  return json.loads(response.read()) if response.status != 204 else None
+
+          with urlopen("http://localhost:8000/health", timeout=10) as response:
+              health = json.loads(response.read())
+          assert health["status"] == "ok"
+
+          project = request("/api/v1/projects", "POST", {"name": "CI integration project"})
+          accepted = request(
+              f"/api/v1/projects/{project['id']}/tasks/async",
+              "POST",
+              {"title": "Persist from background worker"},
+          )
+
+          for _ in range(90):
+              job = request(f"/api/v1/projects/jobs/{accepted['job_id']}")
+              if job["status"] == "finished":
+                  assert job["result"]["title"] == "Persist from background worker"
+                  break
+              if job["status"] == "failed":
+                  raise AssertionError(job["error"])
+              time.sleep(1)
+          else:
+              raise TimeoutError("Background task did not finish within 90 seconds")
+
+          projects = request("/api/v1/projects")
+          saved_project = next(item for item in projects if item["id"] == project["id"])
+          assert saved_project["tasks"][0]["title"] == "Persist from background worker"
+          print("API, Redis queue, worker, cache invalidation and PostgreSQL persistence passed.")
+          PY
+      - name: Stop services
+        if: always()
+        run: docker compose down --volumes
+
+  publish:
+    name: Publish production container images
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [backend, frontend, integration]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish API image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/excellence-api:latest
+            ghcr.io/${{ github.repository_owner }}/excellence-api:${{ github.sha }}
+      - name: Build and publish worker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile.worker
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/excellence-worker:latest
+            ghcr.io/${{ github.repository_owner }}/excellence-worker:${{ github.sha }}
+      - name: Build and publish web image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/excellence-web:latest
+            ghcr.io/${{ github.repository_owner }}/excellence-web:${{ github.sha }}
